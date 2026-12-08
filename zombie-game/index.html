@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Zombie Survival</title>
+<style>
+  body{margin:0;overflow:hidden;background:#0b0f14;font-family:sans-serif;user-select:none}
+  #hud{position:fixed;top:12px;left:12px;color:#fff;font-size:18px;text-shadow:0 0 4px #000;line-height:1.5}
+  #bar{width:200px;height:14px;background:#400;border:1px solid #fff;margin-bottom:6px}
+  #fill{height:100%;width:100%;background:#d33}
+  #help{font-size:13px;opacity:.8}
+  #warn{color:#ffb347;font-size:14px;max-width:360px}
+  #cross{position:fixed;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border:2px solid rgba(255,255,255,.8);border-radius:50%;pointer-events:none}
+  #over{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;color:#fff;background:rgba(0,0,0,.75);font-size:30px}
+  button{font-size:20px;padding:10px 24px;margin-top:18px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="bar"><div id="fill"></div></div>
+  <div id="stats"></div>
+  <div id="help">WASD / Left stick: move<br>Mouse / Right stick: camera (click to capture mouse)<br>Left click / Space / RT or A: shoot</div>
+  <div id="warn"></div>
+</div>
+<div id="cross"></div>
+<div id="over"><div>Game Over</div><div id="final" style="font-size:20px;margin-top:8px"></div><button onclick="location.reload()">Restart</button></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/utils/SkeletonUtils.js"></script>
+<script>
+// =====================================================
+//  CONFIG: replace the model files with your own.
+//  height = size in metres, rot = turn the model if it faces the wrong way (Math.PI = 180deg)
+//  anim = regex used to pick the moving animation by clip name
+// =====================================================
+const PLAYER = { url: 'models/Soldier.glb', height: 1.8, rot: 0, anim: 'run|walk' };
+const ENEMIES = [
+  // human zombie (placeholder = Soldier tinted green; use your own zombie.glb)
+  { name: 'Zombie',      url: 'models/Soldier.glb', height: 1.8, rot: 0, tint: 0x7fb07f, anim: 'walk',
+    hp: 2, speed: 2.0, damage: 15, radius: 0.7, from: 1, weight: 3 },
+  // animal zombie (placeholder = Horse; use your own dog.glb / wolf.glb)
+  { name: 'Zombie Animal', url: 'models/Horse.glb', height: 1.5, rot: 0, tint: null, anim: 'gallop|run',
+    hp: 3, speed: 4.2, damage: 20, radius: 1.0, from: 3, weight: 1 },
+];
+
+// ---------- Scene ----------
+const clamp = THREE.MathUtils.clamp;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0f14);
+scene.fog = new THREE.Fog(0x0b0f14, 25, 75);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(15, 30, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 1, far: 80 });
+scene.add(sun);
+
+const ARENA = 38;
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(ARENA * 2, ARENA * 2), new THREE.MeshStandardMaterial({ color: 0x2a3a2a }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ---------- Model loading ----------
+const loader = new THREE.GLTFLoader();
+const cache = {};
+let modelFail = false;
+function loadGLTF(url) {
+  if (!cache[url]) cache[url] = new Promise(res => loader.load(url, g => res(g), undefined, () => { modelFail = true; res(null); }));
+  return cache[url];
+}
+
+// Builds an actor: { obj (Group), update(dt), setMoving(bool) }
+async function makeActor(cfg) {
+  const g = await loadGLTF(cfg.url);
+  const obj = new THREE.Group();
+  const actor = { obj, mixer: null, idle: null, move: null, cur: null };
+  let model;
+
+  if (g) {
+    model = THREE.SkeletonUtils.clone(g.scene);
+    model.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        if (cfg.tint != null && o.material && !Array.isArray(o.material)) {
+          o.material = o.material.clone();
+          o.material.color.set(cfg.tint);
+        }
+      }
+    });
+  } else {
+    // fallback so the game still runs without models
+    model = new THREE.Mesh(new THREE.BoxGeometry(0.8, cfg.height, 0.8), new THREE.MeshStandardMaterial({ color: cfg.tint ?? 0x3399ff }));
+    model.castShadow = true;
+  }
+
+  obj.add(model);
+  model.rotation.y = cfg.rot || 0;
+  obj.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(model);
+  const h = box.max.y - box.min.y;
+  if (h > 0) model.scale.multiplyScalar(cfg.height / h);
+  obj.updateMatrixWorld(true);
+  box = new THREE.Box3().setFromObject(model);
+  const c = box.getCenter(new THREE.Vector3());
+  model.position.set(-c.x, -box.min.y, -c.z); // feet on the ground, centred
+
+  if (g && g.animations.length) {
+    actor.mixer = new THREE.AnimationMixer(model);
+    const actions = {};
+    g.animations.forEach(clip => actions[clip.name.toLowerCase()] = actor.mixer.clipAction(clip));
+    const names = Object.keys(actions);
+    const find = re => { const n = names.find(n => re.test(n)); return n ? actions[n] : null; };
+    actor.idle = find(/idle/);
+    actor.move = find(new RegExp(cfg.anim || 'run|walk|gallop')) || find(/run|walk|gallop/) || actions[names[0]];
+  }
+  actor.update = dt => { if (actor.mixer) actor.mixer.update(dt); };
+  actor.setMoving = moving => {
+    if (!actor.move) return;
+    if (actor.idle) {
+      const t = moving ? actor.move : actor.idle;
+      if (actor.cur !== t) {
+        t.reset().fadeIn(0.2).play();
+        if (actor.cur) actor.cur.fadeOut(0.2);
+        actor.cur = t;
+      }
+    } else {
+      if (!actor.cur) { actor.move.play(); actor.cur = actor.move; }
+      actor.move.timeScale = moving ? 1 : 0;
+    }
+  };
+  return actor;
+}
+
+// ---------- State ----------
+let player = null;
+let hp = 100, score = 0, wave = 0, toSpawn = 0, pending = 0, spawnTimer = 0, lastShot = 0, over = false;
+let best = 0;
+try { best = +localStorage.getItem('zs_best') || 0; } catch (e) {}
+const enemies = [], bullets = [], keys = {};
+let yaw = 0, pitch = 0.45, shootHeld = false;
+
+// ---------- Input ----------
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => keys[e.code] = false);
+renderer.domElement.addEventListener('click', () => { if (!over) renderer.domElement.requestPointerLock(); });
+addEventListener('mousedown', e => { if (e.button === 0) shootHeld = true; });
+addEventListener('mouseup', e => { if (e.button === 0) shootHeld = false; });
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement === renderer.domElement) {
+    yaw -= e.movementX * 0.0025;
+    pitch = clamp(pitch + e.movementY * 0.0025, -0.15, 1.2);
+  }
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+function dead(v) { return Math.abs(v) < 0.15 ? 0 : v; }
+
+// ---------- Helpers ----------
+function turnTo(o, target, rate) {
+  const d = ((target - o.rotation.y + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+  o.rotation.y += d * Math.min(1, rate);
+}
+
+function pickEnemyType() {
+  const pool = ENEMIES.filter(e => e.from <= wave);
+  let total = pool.reduce((s, e) => s + e.weight, 0), r = Math.random() * total;
+  for (const e of pool) { r -= e.weight; if (r <= 0) return e; }
+  return pool[0];
+}
+
+async function spawnEnemy() {
+  const cfg = pickEnemyType();
+  pending++;
+  const a = await makeActor(cfg);
+  const ang = Math.random() * Math.PI * 2;
+  a.obj.position.set(
+    clamp(player.obj.position.x + Math.cos(ang) * 30, -ARENA, ARENA), 0,
+    clamp(player.obj.position.z + Math.sin(ang) * 30, -ARENA, ARENA));
+  a.cfg = cfg;
+  a.hp = cfg.hp + Math.floor(wave / 5);
+  a.speed = Math.min(cfg.speed + wave * 0.1, cfg.speed * 2);
+  a.setMoving(true);
+  scene.add(a.obj);
+  enemies.push(a);
+  pending--;
+}
+
+function shoot(now, camFwd) {
+  if (now - lastShot < 0.2) return;
+  lastShot = now;
+  const b = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffdd44 }));
+  const muzzle = player.obj.position.clone().add(new THREE.Vector3(0, 1.4, 0));
+  // aim at a far point along the camera direction so bullets go where the crosshair points
+  const aimPoint = camera.position.clone().addScaledVector(camFwd, 40);
+  const dir = new THREE.Vector3(aimPoint.x - muzzle.x, 0, aimPoint.z - muzzle.z).normalize();
+  b.position.copy(muzzle).addScaledVector(dir, 0.8);
+  b.userData = { dir, life: 1.5 };
+  scene.add(b);
+  bullets.push(b);
+}
+
+function removeFrom(list, i) { scene.remove(list[i].obj || list[i]); list.splice(i, 1); }
+
+function endGame() {
+  over = true;
+  if (document.exitPointerLock) document.exitPointerLock();
+  if (score > best) { best = score; try { localStorage.setItem('zs_best', best); } catch (e) {} }
+  document.getElementById('final').textContent = `Score: ${score}  |  Wave: ${wave}  |  Best: ${best}`;
+  document.getElementById('over').style.display = 'flex';
+}
+
+// ---------- Main loop ----------
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const now = clock.elapsedTime;
+  if (!player) return;
+
+  // gamepad
+  const pad = (navigator.getGamepads && navigator.getGamepads()[0]) || null;
+  let gx = 0, gy = 0, shootPad = false;
+  if (pad) {
+    gx = dead(pad.axes[0] || 0); gy = dead(pad.axes[1] || 0);
+    yaw -= dead(pad.axes[2] || 0) * 2.6 * dt;
+    pitch = clamp(pitch + dead(pad.axes[3] || 0) * 1.5 * dt, -0.15, 1.2);
+    shootPad = !!(pad.buttons[7] && pad.buttons[7].pressed) || !!(pad.buttons[0] && pad.buttons[0].pressed) || !!(pad.buttons[5] && pad.buttons[5].pressed);
+  }
+
+  // camera-relative directions
+  const camFwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+  const camRight = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+
+  if (!over) {
+    // movement
+    const ix = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0) + gx;
+    const iz = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0) - gy;
+    const move = new THREE.Vector3().addScaledVector(camRight, ix).addScaledVector(camFwd, iz);
+    const moving = move.lengthSq() > 0.01;
+    if (move.length() > 1) move.normalize();
+    const p = player.obj.position;
+    p.addScaledVector(move, 7 * dt);
+    p.x = clamp(p.x, -ARENA, ARENA);
+    p.z = clamp(p.z, -ARENA, ARENA);
+
+    const firing = shootHeld || keys.Space || shootPad;
+    if (firing) turnTo(player.obj, Math.atan2(camFwd.x, camFwd.z), 0.25);
+    else if (moving) turnTo(player.obj, Math.atan2(move.x, move.z), 0.2);
+    player.setMoving(moving);
+    if (firing) shoot(now, camFwd);
+
+    // waves
+    if (enemies.length === 0 && toSpawn === 0 && pending === 0) { wave++; toSpawn = wave * 5; }
+    spawnTimer -= dt;
+    if (toSpawn > 0 && spawnTimer <= 0) { spawnEnemy(); toSpawn--; spawnTimer = 0.8; }
+
+    // bullets
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.position.addScaledVector(b.userData.dir, 35 * dt);
+      b.userData.life -= dt;
+      let hit = false;
+      for (let j = enemies.length - 1; j >= 0; j--) {
+        const e = enemies[j], ep = e.obj.position;
+        if (Math.hypot(b.position.x - ep.x, b.position.z - ep.z) < e.cfg.radius + 0.15) {
+          e.hp--; hit = true;
+          if (e.hp <= 0) { removeFrom(enemies, j); score += 10; }
+          break;
+        }
+      }
+      if (hit || b.userData.life <= 0) removeFrom(bullets, i);
+    }
+
+    // enemies chase + damage
+    for (const e of enemies) {
+      const ep = e.obj.position;
+      const vx = p.x - ep.x, vz = p.z - ep.z, d = Math.hypot(vx, vz);
+      if (d > 0.001) {
+        ep.x += (vx / d) * e.speed * dt;
+        ep.z += (vz / d) * e.speed * dt;
+        turnTo(e.obj, Math.atan2(vx, vz), 0.15);
+      }
+      if (d < e.cfg.radius + 0.6) hp -= e.cfg.damage * dt;
+      e.update(dt);
+    }
+    if (hp <= 0) { hp = 0; endGame(); }
+  }
+  player.update(dt);
+
+  // third-person camera (over the shoulder)
+  const target = player.obj.position.clone().add(new THREE.Vector3(0, 1.6, 0)).addScaledVector(camRight, 0.8);
+  const dist = 6;
+  camera.position.set(
+    target.x - camFwd.x * Math.cos(pitch) * dist,
+    target.y + Math.sin(pitch) * dist,
+    target.z - camFwd.z * Math.cos(pitch) * dist);
+  camera.lookAt(target);
+
+  document.getElementById('fill').style.width = hp + '%';
+  document.getElementById('stats').innerHTML = `Score: ${score}<br>Wave: ${wave}<br>Best: ${best}`;
+  renderer.render(scene, camera);
+}
+
+// ---------- Start ----------
+(async function init() {
+  document.getElementById('warn').textContent = 'Loading models...';
+  player = await makeActor(PLAYER);
+  scene.add(player.obj);
+  player.setMoving(false);
+  document.getElementById('warn').textContent = modelFail
+    ? 'Models not loaded, using simple boxes. Run the game through a local server (see README).'
+    : '';
+})();
+loop();
+</script>
+</body>
+</html>
